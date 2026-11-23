@@ -146,12 +146,38 @@ def audio_to_spectrogram(waveform, sample_rate, type_in, n_fft, n_mels, hop_leng
 
 
 
+
+def _z(x):
+    return (x - x.mean()) / x.std()          # pandas std (ddof=1); NaNs are skipped
+
+def add_s_columns(df, ckpt, by="spk", FORMANT_COLS = ["f1_norm", "f2_norm"]):
+    """Add f1_norm, f2_norm, dur_norm, s, s_01, dur_01 to corpus metadata,
+    using the stimulus axis w and the MinMaxScaler saved in ckpt.
+    by="spk" -> z-score within speaker; by=None -> z-score over the whole df."""
+    df = df.copy()
+    df["_dur"] = np.log(df["dur"]) if ckpt["log_dur"] else df["dur"]
+    for name, src in [("f1", "f1"), ("f2", "f2"), ("dur", "_dur")]:
+        df[f"{name}_norm"] = _z(df[src]) if by is None else df.groupby(by)[src].transform(_z)
+    df = df.drop(columns="_dur")
+
+    df["s"] = df[FORMANT_COLS].to_numpy() @ np.asarray(ckpt["w"])
+
+    # Praat returns NaN when it can't track a formant; leave those rows NaN instead of crashing the scaler
+    ok = df[ckpt["feature_names"]].notna().all(axis=1)
+    df["s_01"], df["dur_01"] = np.nan, np.nan
+    X = ckpt["scaler"].transform(df.loc[ok, ckpt["feature_names"]].to_numpy())
+    df.loc[ok, "s_01"], df.loc[ok, "dur_01"] = X[:, 0], X[:, 1]
+    return df
+
+
 def extract_timit(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_final/data/',
                   type_in = 'mel',
                   n_fft = 512, 
                   corpus_root = '/fs/clip-realspeech/corpora/TIMIT/TIMIT_ORIG/',
                   step = 128,
-                  n_mels = 80
+                  n_mels = 80,
+                  stim_ckpt_path = '/fs/clip-realspeech/projects/speech_in_noise/me_final/toy_model/data/timit_allv.pt',
+                  norm_by = 'spk'
                   ):
     maxs = []
     mins = []
@@ -221,9 +247,7 @@ def extract_timit(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_final
                                         
                                         data_d[type_dir][name_id] = spec[0,:,frame_start:frame_end]
                                     df=pd.DataFrame(d_interim)
-                                    dfs.append(df)
-
-      
+                                    dfs.append(df)      
     spec_min = min(mins)
     spec_max = max(maxs)
     data_d['train'] = {k:(v - spec_min) / (spec_max - spec_min + 1e-6) for k,v in data_d['train'].items()}
@@ -231,25 +255,12 @@ def extract_timit(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_final
     
     df_fin = pd.concat(dfs).reset_index()
     del df_fin['index']
+    if stim_ckpt_path is not None:
+        stim_ckpt = torch.load(stim_ckpt_path, weights_only=False)
+        df_fin = add_s_columns(df_fin, stim_ckpt, by=norm_by)
     df_fin.to_csv(f'{out_dir}meta/tim_{type_in}_{n_fft}_{step}.csv')
     print("Dataframe saved")
     mapping = {label: index for index, label in enumerate(vowels)}
-
-    # X_train = np.array(list(data_d['train'].values()))
-    # y_train = np.array(list(data_d['train'].keys()))
-    # X_val = np.array(list(data_d['test'].values()))
-    # y_val = np.array(list(data_d['test'].keys()))
-    
-    # numeric_y_train = [mapping[val] for val in y_train]
-    # numeric_y_val = [mapping[val] for val in y_val]
-
-    # scaler = MinMaxScaler(feature_range=(0, 1))
-    # X_train_scaled = scaler.fit_transform(X_train)
-    # X_val_scaled = scaler.transform(X_val)
-    # X_train_scaled = torch.from_numpy(X_train_scaled).float()
-    # X_val_scaled = torch.from_numpy(X_val_scaled).float()
-    # train_dataset = TensorDataset(X_train_scaled, numeric_y_train)
-    # val_dataset = TensorDataset(X_val_scaled, numeric_y_val)
 
     checkpoint = {
         'train': data_d['train'],
@@ -259,8 +270,10 @@ def extract_timit(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_final
         'mapping': mapping
     }
     torch.save(checkpoint, f'{out_dir}tim_{type_in}_{n_fft}_{step}.pt')
-    # torch.save(data_d, f'{out_dir}tim_{type_in}_{n_fft}_{step}.pt')
     print("Dataset saved")
+    stims = get_exp_stim(spec_min, spec_max, type_in)
+    torch.save(stims, f'{out_dir}stims_{type_in}_{n_fft}_{step}.pt')
+    print(f"{type_in} stims saved")
 
 
 
@@ -273,7 +286,6 @@ def extract_buc(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_final/d
     
     meta_df_buc = pd.read_csv('/fs/clip-realspeech/projects/speech_in_noise/me_final/data/meta/buc_spk2gen.csv', delimiter=' ')
 
-    res = {'phone':[],'start':[],'end':[],'frame_start':[],'frame_end':[],'f1':[],'f2':[],'dur':[]}
     data_d = {}
     dfs = []
     maxs = []
@@ -299,6 +311,7 @@ def extract_buc(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_final/d
                                     txt=root+f'{file_spk}.txt',
                                     wav=root+f'{file_spk}.wav'
                                     )
+            res = {'phone':[],'start':[],'end':[],'frame_start':[],'frame_end':[],'f1':[],'f2':[],'dur':[]}
             for phone in track.phones:
                 if phone.seg == 'ae' or phone.seg=='eh':
                     start_sample = int(phone.beg*sr)
@@ -480,7 +493,8 @@ def extract_artfeats(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_fi
     del df_fin['index']
     df_fin.to_csv(f'{out_dir}meta/tim_{type_in}_{n_fft}_{step}.csv')
     print("Dataframe saved")
-    mapping = {label: index for index, label in enumerate(vowels)}
+    # mapping = {label: index for index, label in enumerate(vowels)}
+    mapping = {v: i for i, v in enumerate(sorted(vowels))}
 
     checkpoint = {
         'train': data_d['train'],
@@ -490,4 +504,94 @@ def extract_artfeats(out_dir='/fs/clip-realspeech/projects/speech_in_noise/me_fi
         'mapping': mapping
     }
     torch.save(checkpoint, f'{out_dir}tim_{type_in}_{n_fft}_{step}.pt')
-    print("Dataset saved")
+    print("Art Dataset saved")
+    stims = get_art_stim(spec_min, spec_max)
+    torch.save(stims, f'{out_dir}stims_{type_in}_{n_fft}_{step}.pt')
+    print("Art stims saved")
+
+def get_art_stim(min_scale, max_scale):
+    origfile_path='/fs/clip-realspeech/projects/speech_in_noise/me_final/data/orig_test_stimuli/'
+    folder_path = '/fs/clip-realspeech/projects/speech_in_noise/SSL-SI-tool/stimfeats/'
+    step = 0.01
+    min_lens = {1:[], 2:[], 3:[],4:[], 5:[], 6:[], 7:[]}
+
+    res = {'start': [], 
+            'end':[], 
+            'frame_start':[], 
+            'frame_end':[],
+            'dur_step':[],
+            'spec_step':[],
+            'filename':[],
+            }
+    stims = {}
+    for dir_file in os.listdir(folder_path):
+        if dir_file.endswith('.npy'):
+            npf = np.load(folder_path+dir_file)
+            filename = '_'.join(dir_file.split('_')[-3:-1])
+            wav = filename + '.wav'
+            tg_path = origfile_path + filename + '.TextGrid'
+            dur_step = int(dir_file.split('_')[-3][-1])
+            spec_step = int(dir_file.split('_')[-2][-1])
+            if os.path.exists(tg_path):
+                sound = parselmouth.Sound(os.path.join(origfile_path, wav))
+                tg = parselmouth.read(tg_path)
+                tier_number = 1 
+                num_intervals = parselmouth.praat.call(tg, "Get number of intervals", tier_number)
+                for i in range(1, num_intervals + 1):
+                    label = parselmouth.praat.call(tg, "Get label of interval", tier_number, i)
+                    start = parselmouth.praat.call(tg, "Get start time of interval", tier_number, i)
+                    end = parselmouth.praat.call(tg, "Get end time of interval", tier_number, i)
+                    if label: # Skip empty intervals
+                        print(f"File: {wav} | Label: {label} | {start:.3f} - {end:.3f}")
+                        res['dur_step'].append(dur_step)
+                        res['spec_step'].append(spec_step)
+                        res['start'].append(start)
+                        res['end'].append(end)
+                        frame_start = int(np.floor(start/step))
+                        frame_end = int(np.ceil(end/step))
+                        res['frame_start'].append(frame_start)
+                        res['frame_end'].append(frame_end)
+                        res['filename'].append(filename)
+                        sliced_spec = torch.tensor(npf[:, frame_start:frame_end], dtype=torch.float32)
+                        stims[filename] = sliced_spec
+                        min_lens[dur_step].append(sliced_spec.shape[-1])
+    for dur_step in min_lens:
+        min_lens[dur_step] = min(min_lens[dur_step])
+    stims = {key: vals[:, :(min_lens[int(key.split('_')[0][-1])])] for key, vals in stims.items()}
+    stims = {key: (vals - min_scale) / (max_scale - min_scale + 1e-6) for key, vals in stims.items()}
+    return(stims)
+
+
+def get_exp_stim(min_scale, max_scale, type_in):
+    wudf = pd.read_csv('/fs/clip-realspeech/projects/speech_in_noise/me_final/data/meta/wustim_metadata.csv')
+    root = "/fs/clip-realspeech/projects/speech_in_noise/me_final/data/orig_test_stimuli/"
+    sr = 16000
+    n_mels = 80
+    if type_in == 'mfcc' or type_in == 'mel':
+        n_fft = 512
+        step = 128
+    else:
+        n_fft = 320
+        step = 160        
+    stims = {}
+    min_lens = {1:[], 2:[], 3:[],4:[], 5:[], 6:[], 7:[]}
+    for file in os.listdir(root):
+        if file.endswith('.wav'):
+            file_path = os.path.join(root, file)
+            wav, sr_ = torchaudio.load(file_path)
+            waveform = F.resample(wav, orig_freq=sr_, new_freq=sr)
+            spec = audio_to_spectrogram(waveform, sr, type_in, n_fft, n_mels, hop_length=step)
+            spec_step = int(file.split('.')[0].split('_')[1][-1])
+            dur_step = int(file.split('.')[0].split('_')[0][-1])
+            start = wudf[(wudf.dur_step==dur_step)&(wudf.spec_step==spec_step)].start.values[0]
+            end = wudf[(wudf.dur_step==dur_step)&(wudf.spec_step==spec_step)].end.values[0]
+            frame_start = int(np.floor(start*sr/step)) 
+            frame_end = int(np.ceil(end*sr/step))
+            sliced_spec = spec[0, :, frame_start:frame_end]   # >>> [BUG 4] was spec[:, :, ...] -> [1, F, T]
+            stims[file] = sliced_spec
+            min_lens[dur_step].append(sliced_spec.shape[-1])
+    for dur_step in min_lens:
+        min_lens[dur_step] = min(min_lens[dur_step])
+    stims = {key: vals[:, :(min_lens[int(key.split('_')[0][-1])])] for key, vals in stims.items()}   # now trims TIME (see BUG 4)
+    stims = {key: (vals - min_scale) / (max_scale - min_scale + 1e-6) for key, vals in stims.items()}
+    return(stims)

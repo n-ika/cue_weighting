@@ -1,214 +1,143 @@
+"""Cue weights from the model's OWN decision layer (models trained with --dec).
+No LDA: p(ae) comes straight from model.decide(z). Works for N=1 and N=20 models.
+Uses the same data/stimulus pipeline as get_cw.py (create_data.py), so inputs are [s_01, dur_01].
+"""
+import json
+import traceback
+import warnings
 import numpy as np
-import matplotlib.pyplot as plt
 import pandas as pd
-import scipy
-import os
-from parselmouth.praat import call
-import seaborn as sns
 import torch
-from LinVAE import *
-from sklearn.discriminant_analysis import LinearDiscriminantAnalysis as LDA
-import statsmodels.formula.api as smf
-import argparse
+import statsmodels.api as sm
+
+from models import LinearVAE
+from create_data import (load_data, model_dir, prep_stim, transform_stimuli, STIM_PATH, TOY)
+
+CORPORA = ["timit", "timit_allv"]     # binary (ae/eh) and N-class corpora
+CUES = ["none", "formants", "duration"]
+BETAS = [0.001]
+N_SIMS = 100
+EPOCH = 30                            # must be a saved checkpoint
+DEC = True                            # MUST be True: decision layer is only trained with --dec
+TESTING = False                        # must match how main.py was launched (--testing)
+N_SAMPLES = 20                       # z is sampled; average p_ae over this many draws (1 = single draw)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-
-def get_val_results(val_loader, mapping, model, device):
-    res = {'z':[], 'recon':[], 'mu':[], 'logvar':[], 'vowel':[], 'orig':[], 'f1':[], 'dur':[], 'dec':[]}
-    for data, labels in val_loader:
-        data = data.to(device)
-        mu, logvar = model.encode(data)
+@torch.no_grad()
+def p_ae_from_decision(model, X, ae, eh, n_samples=N_SAMPLES):
+    """P(ae) from the decision layer.
+    N=1 : decision layer is a single logit trained with BCE, label ae=1 -> sigmoid(logit).
+    N>1 : softmax over classes; P(ae | ae or eh) = sigmoid(logit_ae - logit_eh)."""
+    mu, logvar = model.encode(X)
+    ps = []
+    zs = []
+    for _ in range(n_samples):
         z = model.reparameterize(mu, logvar)
-        dec = model.decide(z)
-        decision = torch.sigmoid(dec)
-        if decision.ndim == 2 and decision.shape[1] == 20:
-            # decision = torch.argmax(decision, dim=1)
-            if decision[0,mapping['eh']] > decision[0,mapping['ae']]:
-                res['dec'].append(0)
-            elif decision[0,mapping['eh']] < decision[0,mapping['ae']]:
-                res['dec'].append(1)
-            else:
-                res['dec'].append(0.5)
+        logits = model.decide(z)
+        if logits.shape[1] == 1:
+            p = torch.sigmoid(logits[:, 0])
         else:
-            res['dec'].extend(decision.cpu().detach())
-        x_recon = model.decode(z)
-        res['z'].append(z)
-        res['recon'].append(x_recon)
-        res['mu'].append(mu)
-        res['logvar'].append(logvar)
-        res['vowel'].append(labels.cpu().detach())
-        res['f1'].append(data[0,0].cpu().detach())
-        res['dur'].append(data[0,1].cpu().detach())
-        res['orig'].append(data.cpu().detach())
-    res['z'] = torch.cat(res['z'], dim=0).cpu().detach().numpy()
-    res['recon'] = torch.cat(res['recon'], dim=0).cpu().detach().numpy()
-    res['mu'] = torch.cat(res['mu'], dim=0).cpu().detach().numpy()
-    res['logvar'] = torch.cat(res['logvar'], dim=0).cpu().detach().numpy()
-    res['vowel'] = torch.cat(res['vowel'], dim=0).cpu().detach().numpy()
-    res['f1'] = np.array(res['f1'])
-    res['dur'] = np.array(res['dur'])
-    res['orig'] = torch.cat(res['orig'], dim=0).cpu().detach().numpy()
-    res['dec'] = np.array(res['dec']).flatten()
-    if dec.shape[1] != 20:
-        res['dec'] = np.where(res['dec'] > 0.5, 1, 0)
-    return res
+            p = torch.sigmoid(logits[:, ae] - logits[:, eh])
+        zs.append(z)
+        ps.append(p)
+    return torch.stack(ps).mean(0).cpu().numpy(), torch.stack(zs).cpu().numpy()
 
 
-def test_model(model, wudf, mapping, scaler, device):
-    print("Testing model on WU stimuli...")
-    vals = wudf[['f1', 'dur']].to_numpy()
-    vals = (vals - vals.mean(axis=0)) / vals.std(axis=0)
-    vals = torch.tensor(scaler.transform(vals), dtype=torch.float32)
-    labels = torch.tensor(wudf[['spec_step', 'dur_step']].to_numpy(), dtype=torch.float32)
-
-    wu_d = {'z':[], 'recon':[], 'mu':[], 'logvar':[], 'orig':[], 'f1':[], 'dur':[],'dec':[],'acc':[]}
-    for data, label in zip(vals, labels):
-        data = data.to(device)
-        mu, logvar = model.encode(data)
-        z = model.reparameterize(mu, logvar)
-        decision = torch.sigmoid(model.decide(z))
-        if decision.shape[0] == 20:
-            # decision = torch.argmax(decision, dim=0)
-            if decision[mapping['eh']] > decision[mapping['ae']]:
-                wu_d['dec'].append(0)
-            elif decision[mapping['eh']] < decision[mapping['ae']]:
-                wu_d['dec'].append(1)
-            else:
-                wu_d['dec'].append(0.5)
-        else:
-            wu_d['dec'].append(decision.cpu().detach())
-        x_recon = model.decode(z)
-        wu_d['z'].append(z.unsqueeze(0))
-        wu_d['recon'].append(x_recon)
-        wu_d['mu'].append(mu)
-        wu_d['logvar'].append(logvar)
-        wu_d['f1'].append(label[0])
-        wu_d['dur'].append(label[1])
-        wu_d['orig'].append(data)
-    wu_d['z'] = torch.cat(wu_d['z'], dim=0).cpu().detach().numpy()
-    wu_d['recon'] = torch.cat(wu_d['recon'], dim=0).cpu().detach().numpy()
-    wu_d['mu'] = torch.cat(wu_d['mu'], dim=0).cpu().detach().numpy()
-    wu_d['logvar'] = torch.cat(wu_d['logvar'], dim=0).cpu().detach().numpy()
-    wu_d['f1'] = torch.stack(wu_d['f1'], dim=0).cpu().detach().numpy()
-    wu_d['dur'] = torch.stack(wu_d['dur'], dim=0).cpu().detach().numpy()
-    wu_d['orig'] = torch.cat(wu_d['orig'], dim=0).cpu().detach().numpy()
-    wu_d['dec'] = np.array(wu_d['dec']).flatten()
-    if decision.shape[0] != 20:
-        wu_d['dec'] = np.where(wu_d['dec'] > 0.5, 1, 0)
-    dec_df = pd.DataFrame({
-    'z1': wu_d['z'][:,0],
-    'z2': wu_d['z'][:,1],
-    'dec': wu_d['dec'],
-    'f1': wu_d['f1'],
-    'dur': wu_d['dur']
-        })
-    return(dec_df)
+def get_weights(df, eps=1e-6):
+    """Fractional-logit GLM  p_ae ~ dur + spec  (identical to get_cw.py).
+    Returns (cw_dur, cw_spec, fallback); degenerate fits give 0.5 / 0.5 with fallback=True."""
+    p = np.clip(df["p_ae"].to_numpy(), eps, 1 - eps)
+    X = sm.add_constant(df[["dur", "spec"]].to_numpy(dtype=float))   # const, dur, spec
+    ok = False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = sm.GLM(p, X, family=sm.families.Binomial()).fit()
+        b = np.asarray(res.params)
+        ok = bool(res.converged) and np.all(np.isfinite(b)) and (abs(b[1]) + abs(b[2]) > 1e-6)
+    except Exception:
+        ok = False
+    if not ok:
+        return 0.5, 0.5, True
+    d, s = abs(b[1]), abs(b[2])
+    return d / (d + s), s / (d + s), False
 
 
+def run_corpus(name_corpus):
+    ckpt = load_data(name_corpus)
+    ae, eh = ckpt["mapping"]["ae"], ckpt["mapping"]["eh"]
 
-def get_weights(dec_df):
-    lmm = smf.ols(formula = 'dec' +' ~ dur + f1', data=dec_df)
-    results = lmm.fit()
-    dur_w = np.abs(float(results.params.dur)) 
-    spec_w = np.abs(float(results.params.f1))
-    summed = dur_w + spec_w
-    if summed > 0:
-        cw_dur = dur_w/summed
-        cw_spec = spec_w/summed
-    else:
-        print(summed,dur_w,spec_w)
-    return cw_dur, cw_spec
+    # --- stimuli (same for every model of this corpus) ---
+    stim = transform_stimuli(prep_stim(pd.read_csv(STIM_PATH), ckpt["log_dur"]), ckpt)
+    X_stim = torch.tensor(stim[["s_01", "dur_01"]].to_numpy(), dtype=torch.float32, device=device)
+    spec_steps, dur_steps = stim["spec_step"].to_numpy(), stim["dur_step"].to_numpy()
 
+    # --- 'real' data: held-out corpus tokens, ae/eh only (the 20-class val set has other vowels) ---
+    Xv, yv = ckpt["val_dataset"].tensors
+    yv = yv.numpy().astype(int)
+    keep = np.isin(yv, [ae, eh])
+    Xr_np, yr = Xv.numpy()[keep], (yv[keep] == ae).astype(int)
+    Xr = torch.tensor(Xr_np, dtype=torch.float32, device=device)
 
+    print(f"[{name_corpus}] N={ckpt['N']}  w={ckpt['w']}  real ae/eh val tokens={len(yr)}")
+    print("  s_01 by spec_step:", stim.groupby("spec_step")["s_01"].mean().round(3).tolist())
+    print("  dur_01 by dur_step:", stim.groupby("dur_step")["dur_01"].mean().round(3).tolist())
 
-def main(args):
-    root = args.root
-
-    if args.filt == True:
-        name_corpus = 'timit'
-        N = 1
-        hdim = 32
-    else:
-        name_corpus = 'timit_all'
-        N = 20
-        hdim = 64
-
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-    loaded_data = torch.load(root+f'data/timit.pt') # only ever test on AE and EH
-    val_dataset = loaded_data['val_dataset']
-    scaler = loaded_data['scaler']
-    mapping = loaded_data['mapping']
-    val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=1, shuffle=False)
-
-    wudf = pd.read_csv('/fs/clip-realspeech/projects/speech_in_noise/me_final/data/meta/wustim_metadata.csv')
-    wudf['dur'] = wudf.groupby('dur_step')['dur'].transform('mean')
-    wudf['f1'] = wudf.groupby('spec_step')['f1'].transform('mean')
-
-    fin = {
-        'cue': [],
-        'beta': [],
-        'weight': [],
-        'sim_num': [],
-        'exp_cw_dur': [],
-        'exp_cw_spec': [],
-        'real_cw_dur': [],
-        'real_cw_spec': []
-    }
-    for cue in ['none', 'formants', 'duration']:
-        for beta in [0.01]: #, 0.0078, 0.0156]: #, 0.0321, 0.0625, 0.125, 0.25, 0.5, 1.0]:
-            for sim_num in range(1,100+1):
+    rows, printed_tb = [], False
+    for cue in CUES:
+        for beta in BETAS:
+            for sim in range(1, N_SIMS + 1):
+                weight = 1.0 if cue == "none" else 0.999
+                d = model_dir(name_corpus, cue, beta, weight, sim, use_dec=DEC, testing=TESTING)
+                row = dict(corpus=name_corpus, cue=cue, beta=beta, weight=weight, sim_num=sim,
+                           exp_cw_dur=np.nan, exp_cw_spec=np.nan, exp_fallback=np.nan,
+                           real_cw_dur=np.nan, real_cw_spec=np.nan, real_fallback=np.nan,
+                           val_acc=np.nan, status="", path=d)
                 try:
-                    weight = 1.0 if cue == 'none' else 0.999
-                    model = LinearVAE(hdim=hdim,N=N).to(device)
-                    model.load_state_dict(torch.load(root+f'models_dec/{name_corpus}/{cue}_{float(beta)}_{weight}/sim{sim_num}/ckpt_20.pth',
-                                        map_location=device,
-                                        weights_only=False))
-                    print("Loaded model for cue: {}, beta: {}, sim_num: {}".format(cue, beta, sim_num))
-                    res = get_val_results(val_loader, mapping, model, device)
-                    res_df = pd.DataFrame({
-                            'z1': res['z'][:,0],
-                            'z2': res['z'][:,1],
-                            'dec': res['dec'],
-                            'f1': res['f1'],
-                            'dur': res['dur']
-                        })
-                    if res_df.dec.nunique() > 1:
-                        cw_dur, cw_spec = get_weights(res_df)
-                    else:
-                        cw_dur, cw_spec = 0,0
-                    fin['real_cw_dur'].append(cw_dur)
-                    fin['real_cw_spec'].append(cw_spec)
-                    dec_df = test_model(model, wudf, mapping, scaler, device)
-                    print("Tested model")
-                    if dec_df.dec.nunique() > 1:
-                        cw_dur, cw_spec = get_weights(dec_df)
-                    else:
-                        cw_dur, cw_spec = 0,0
-                    print("Extracted weights: cw_dur: {:.4f}, cw_spec: {:.4f}".format(cw_dur, cw_spec))
-                    fin['cue'].append(cue)
-                    fin['beta'].append(beta)
-                    fin['weight'].append(weight)
-                    fin['sim_num'].append(sim_num)
-                    fin['exp_cw_dur'].append(cw_dur)
-                    fin['exp_cw_spec'].append(cw_spec)
+                    cfg = json.load(open(f"{d}/config.json"))
+                    model = LinearVAE(hdim=cfg["hdim"], N=cfg["N"]).to(device)
+                    model.load_state_dict(torch.load(f"{d}/ckpt_{EPOCH}.pth", map_location=device))
+                    model.eval()
+
+                    # experimental stimuli: predictors in step units 1-7
+                    p_exp, z_exp = p_ae_from_decision(model, X_stim, ae, eh)
+                    df_exp = pd.DataFrame({"p_ae": p_exp, "spec": spec_steps, "dur": dur_steps})
+                    row["exp_cw_dur"], row["exp_cw_spec"], row["exp_fallback"] = get_weights(df_exp)
+
+                    # real held-out tokens: predictors are the scaled inputs themselves ([0,1] units)
+                    p_real, z_real = p_ae_from_decision(model, Xr, ae, eh)
+                    df_real = pd.DataFrame({"p_ae": p_real, "spec": Xr_np[:, 0], "dur": Xr_np[:, 1]})
+                    row["real_cw_dur"], row["real_cw_spec"], row["real_fallback"] = get_weights(df_real)
+
+                    row["val_acc"] = float(((p_real > 0.5) == (yr == 1)).mean())   # ae vs eh accuracy
+                    row["status"] = "ok"
+                except FileNotFoundError:
+                    row["status"] = "missing"
                 except Exception as e:
-                    print(f'ERROR processing sim_{sim_num}: {type(e).__name__}: {e}')
-                    import traceback; traceback.print_exc()
-    final_df = pd.DataFrame(fin)
-    final_df.to_csv(root+f'dec_cw_results_{name_corpus}.csv', index=False)
+                    row["status"] = f"error:{type(e).__name__}:{e}"
+                    if not printed_tb:
+                        print(f"\n--- first error ({name_corpus}, {cue}, beta={beta}, sim={sim}) ---")
+                        traceback.print_exc()
+                        printed_tb = True
+                rows.append(row)
+    return rows
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser() 
-    parser.add_argument("--root", "-r", type=str, default="/fs/clip-projects/realspeech/projects/speech_in_noise/me_final/toy_model/", help="Root directory for data and models")
-    # parser.add_argument("--beta", "-b", type=float, default=1.0, help="Weight for the KL divergence term")
-    # parser.add_argument("--epochs", "-e", type=int, default=100, help="Number of training epochs")
-    # parser.add_argument("--batch_size", "-bs", type=int, default=16, help="Batch size for training")
-    # parser.add_argument("--cue", "-c", type=str, choices=["duration", "formants", "none"], default="none")
-    parser.add_argument("--filt", action='store_true', help="Only ae and eh used in training")
+    assert DEC, "The decision layer is only trained with --dec; with DEC=False it is random noise."
+    out = pd.DataFrame([r for c in CORPORA for r in run_corpus(c)])
+    out.to_csv(f"{TOY}results/dec_results.csv", index=False)      # save first
 
-
-    args = parser.parse_args()
-    print(args)
-    print("Using CUDA:", torch.cuda.is_available())
-    main(args)
+    print(out.groupby("corpus")["status"].apply(lambda s: s.str.split(":").str[0].value_counts()))
+    bad = out[out.status != "ok"]
+    if len(bad):
+        print("\nFirst failures (status / expected model dir):")
+        print(bad[["corpus", "status", "path"]].head(5).to_string(index=False))
+    ok = out[out.status == "ok"]
+    if len(ok):
+        print("\nMean over sims (exp = stimuli, real = held-out corpus tokens):")
+        print(ok.groupby(["corpus", "cue", "beta"])[
+            ["exp_cw_dur", "exp_cw_spec", "real_cw_dur", "real_cw_spec",
+             "exp_fallback", "real_fallback", "val_acc"]].mean().round(3))

@@ -2,7 +2,7 @@ tmp/
 figs/
 data/
 models*
-timit_features/
+outputs/
 *.pt
 *.png
 toy_model/models*

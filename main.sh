@@ -12,10 +12,10 @@ export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
 # program launch
-# DO ALL WITH LDA, do beta=1,2,4 for dec all Vs
+
 export cue="none" # "formants" or duration or none
-export type_input="mel"
-export betas=(1.25)
+export type_input="mfcc"
+export betas=(0.001 0.1 1.1 1.25)
 export weight=1.0 #0.999 #0.99 #1.0
 export corpus="tim"
 export nums=({1..1})
@@ -33,7 +33,7 @@ do
 	--cpus-per-task=8 --time 0-03:00:00 --begin=now -e $err -o $out \
 	--wrap "job_nums=($nums_string); job_num=\${job_nums[\$SLURM_ARRAY_TASK_ID]};\
 	python $root/scripts/main.py -c $cue --name_corpus $corpus -w $weight -b $beta -t \
-	$type_input --sim_num \$job_num --epochs 100 -lr 0.0001 --dec --only_ae_eh" 
+	$type_input --sim_num \$job_num --epochs 100 -lr 0.0001 --only_ae_eh" 
 done
 # done
 # only use --only_ae_eh for when filtering dataset to only include 'ae' and 'eh' phones

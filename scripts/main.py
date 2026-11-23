@@ -8,6 +8,7 @@ import pandas as pd
 import argparse
 from tqdm import tqdm
 import random
+from util_stim import *
 
 
 def get_beta(current_step, warmup_steps, anneal_steps, max_beta):
@@ -195,17 +196,12 @@ def main(args):
     os.makedirs(corpus_out_dir, exist_ok=True)
     os.makedirs(root+'figs', exist_ok=True)
     
-    train_lengths = [v.shape[-1] for v in train_dict.values()]
-    test_lengths = [v.shape[-1] for v in val_dict.values()]
-    max_train = max(train_lengths)
-    max_test = max(test_lengths)
-    max_len = max(max_train, max_test)
-    max_len = ((max_len + 7) // 8) * 8
+    max_len = get_max_len(train_dict,val_dict,type_input)
 
-    train_loader = DataLoader(CorpusData(train_dict), batch_size=batch_size, shuffle=True, collate_fn=PadCollate(dim=1,max_len=max_len,type_input=type_input))
-    val_loader = DataLoader(CorpusData(val_dict), batch_size=batch_size, shuffle=True, collate_fn=PadCollate(dim=1,max_len=max_len,type_input=type_input))
-
-    # max_len = 8 #FIXME 
+    train_loader = DataLoader(CorpusData(train_dict), batch_size=batch_size, 
+                              shuffle=True, collate_fn=PadCollate(dim=1,max_len=max_len,type_input=type_input))
+    val_loader = DataLoader(CorpusData(val_dict), batch_size=batch_size, 
+                            shuffle=True, collate_fn=PadCollate(dim=1,max_len=max_len,type_input=type_input))
     # Create model
     if type_input == 'mel':
         model = MelVAE(dec=args.dec, max_len=max_len, N=N).to(device)

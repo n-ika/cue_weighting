@@ -6,7 +6,7 @@ from corpus_data_extraction import *
 
 def main(args):
     root_out = args.out_root
-    type_in = args.type_in
+    # type_in = args.type_in
     n_mels = args.n_mels
     os.makedirs(root_out, exist_ok=True) # .pt files (arrays)
     os.makedirs(f'{root_out}/meta/', exist_ok=True) # .csv files (metadata)
@@ -14,13 +14,14 @@ def main(args):
     hop_length = args.hop_length
 
     if 'tim' in args.corpora:
-        extract_timit(out_dir=root_out,
-                    type_in = type_in,
-                    n_fft = n_fft,
-                    step = hop_length, 
-                    corpus_root = '/fs/clip-realspeech/corpora/TIMIT/TIMIT_ORIG/',
-                    n_mels = n_mels
-                    )
+        for type_in in ['mel', 'mfcc']:
+            extract_timit(out_dir=root_out,
+                            type_in = type_in,
+                            n_fft = n_fft,
+                            step = hop_length, 
+                            corpus_root = '/fs/clip-realspeech/corpora/TIMIT/TIMIT_ORIG/',
+                            n_mels = n_mels
+                            )
         extract_artfeats()
         print('done timit')
     if 'buc' in args.corpora:
@@ -64,11 +65,11 @@ if __name__ == "__main__":
                         type=int, 
                         default=128, 
                         help="Hop length for spectrogram extraction")
-    parser.add_argument("--type_in", 
-                        "-t", 
-                        type=str, 
-                        default='mel', 
-                        help="Type of input for spectrogram extraction [spectral, mel]")
+    # parser.add_argument("--type_in", 
+    #                     "-t", 
+    #                     type=str, 
+    #                     default='mel', 
+    #                     help="Type of input for spectrogram extraction [mfcc, mel]")
     parser.add_argument("--n_mels", 
                         "-nm", 
                         type=int, 
