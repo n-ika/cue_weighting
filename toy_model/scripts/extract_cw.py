@@ -10,11 +10,11 @@ import warnings
 from models import LinearVAE
 from create_data import (load_data, model_dir, prep_stim, transform_stimuli, STIM_PATH, TOY)
 
-CORPORA = ["timit", "timit_allv"] #, "timit_allv"]     # binary (ae/eh) corpus and the N-class (all vowels) corpus
+CORPORA = ["timit", "timit_allv"]
 CUES = ["none", "formants", "duration"]
 BETAS = [0.001]
 N_SIMS = 100
-EPOCH = 30                           # must be a saved checkpoint (main.py saves every 20 and the last)
+EPOCH = 30
 TESTING = False
 DEC = False
 
@@ -25,7 +25,7 @@ def encode_split(loader, model, sample=True):
     for x, y in loader:
         mu, logvar = model.encode(x.to(device))
         z = model.reparameterize(mu, logvar) if sample else mu
-        xs.append(x); zs.append(z.cpu()); ys.append(y)
+        xs.append(x); zs.append(z.detach().cpu()); ys.append(y)
     return (torch.cat(xs).numpy(),
             torch.cat(zs).numpy(),
             torch.cat(ys).numpy().astype(int))
@@ -37,8 +37,7 @@ def get_val_results(val_loader, model):
     for x, y in val_loader:
         mu, logvar = model.encode(x.to(device))
         z = model.reparameterize(mu, logvar)
-        zs.append(z.cpu()); ys.append(y.cpu()); xs.append(x.cpu())
-    # return torch.stack(zs).numpy(), torch.stack(ys).numpy().astype(int)
+        zs.append(z.detach().cpu()); ys.append(y.cpu()); xs.append(x.cpu())
     return torch.cat(zs).numpy(), torch.cat(ys).numpy().astype(int), torch.cat(xs).numpy()
 
 
@@ -58,7 +57,7 @@ def stim_predictions(model, lda, stim, X):
     z = z.cpu().numpy()
     return pd.DataFrame({
         "p_ae": lda.predict_proba(z)[:, 1],   # LDA posterior P(ae); classes are [0=eh, 1=ae]
-        "spec": stim["spec_step"].to_numpy(),  # step units 1-7
+        "spec": stim["spec_step"].to_numpy(),
         "dur": stim["dur_step"].to_numpy(),
     })
 
@@ -67,8 +66,8 @@ def get_weights(df, eps=1e-6):
     """Fractional-logit GLM:  p_ae ~ dur + spec.  Returns (cw_dur, cw_spec, fallback).
     Works for every model. If the fit is degenerate (no convergence, non-finite or ~zero
     coefficients, e.g. constant p_ae), returns 0.5 / 0.5 and fallback=True."""
-    p = np.clip(df["p_ae"].to_numpy(), eps, 1 - eps)        # keeps y strictly inside (0, 1)
-    X = sm.add_constant(df[["dur", "spec"]].to_numpy(dtype=float))   # columns: const, dur, spec
+    p = np.clip(df["p_ae"].to_numpy(), eps, 1 - eps) # keeps y strictly inside (0, 1)
+    X = sm.add_constant(df[["dur", "spec"]].to_numpy(dtype=float)) # columns: const, dur, spec
     ok = False
     try:
         with warnings.catch_warnings():
@@ -94,9 +93,7 @@ def run_corpus(name_corpus):
     print(f"[{name_corpus}] N={ckpt['N']}  w={ckpt['w']}")
     print("  s_01 by spec_step:", stim.groupby("spec_step")["s_01"].mean().round(3).tolist())
     print("  dur_01 by dur_step:", stim.groupby("dur_step")["dur_01"].mean().round(3).tolist())
-    row = dict(corpus=name_corpus, cue=cue, beta=beta, weight=weight, sim_num=sim,
-           exp_cw_dur=np.nan, exp_cw_spec=np.nan, exp_fallback=np.nan,
-           real_cw_dur=np.nan, real_cw_spec=np.nan, real_fallback=np.nan)
+    rows = []
     for cue in CUES:
         for beta in BETAS:
             for sim in range(1, N_SIMS + 1):
@@ -104,37 +101,37 @@ def run_corpus(name_corpus):
                 row = dict(corpus=name_corpus, cue=cue, beta=beta, weight=weight, sim_num=sim)
                 d = model_dir(name_corpus, cue, beta, weight, sim, use_dec=DEC, testing=TESTING)
                 print(d)
-                try:
-                    cfg = json.load(open(f"{d}/config.json")) 
-                    model = LinearVAE(hdim=cfg["hdim"], N=cfg["N"]).to(device)
-                    model.load_state_dict(torch.load(f"{d}/ckpt_{EPOCH}.pth", map_location=device,weights_only=False))
-                    model.eval()
-                    x_tr, z_tr, y_tr = encode_split(train_loader, model)
-                    lda = fit_decision_lda(z_tr, y_tr, ckpt["mapping"])        # fit on TRAIN latents
-                    x_val, z_val, y_val = encode_split(val_loader, model)      # evaluate on VAL
-                    df_pred = pd.DataFrame({
-                        "spec": x_val[:, 0], "dur": x_val[:, 1], "vowel": y_val,
-                        "z1": z_val[:, 0], "z2": z_val[:, 1],
-                        "p_ae": lda.predict_proba(z_val)[:, 1],
-                    })
+                # try:
+                cfg = json.load(open(f"{d}/config.json")) 
+                model = LinearVAE(hdim=cfg["hdim"], N=cfg["N"]).to(device)
+                model.load_state_dict(torch.load(f"{d}/ckpt_{EPOCH}.pth", map_location=device,weights_only=False))
+                model.eval()
+                x_tr, z_tr, y_tr = encode_split(train_loader, model)
+                lda = fit_decision_lda(z_tr, y_tr, ckpt["mapping"])        # fit on TRAIN latents
+                x_val, z_val, y_val = encode_split(val_loader, model)      # evaluate on VAL
+                df_pred = pd.DataFrame({
+                    "spec": x_val[:, 0], "dur": x_val[:, 1], "vowel": y_val,
+                    "z1": z_val[:, 0], "z2": z_val[:, 1],
+                    "p_ae": lda.predict_proba(z_val)[:, 1],
+                })
 
-                    # # held-out accuracy of the decision model, on ae/eh tokens only
-                    # ae, eh = ckpt["mapping"]["ae"], ckpt["mapping"]["eh"]
-                    # m = df_pred.vowel.isin([ae, eh])
-                    # acc = ((df_pred.p_ae[m] > 0.5) == (df_pred.vowel[m] == ae)).mean()
-                    # print(f"val accuracy (ae vs eh): {acc:.3f}")
+                # # held-out accuracy of the decision model, on ae/eh tokens only
+                # ae, eh = ckpt["mapping"]["ae"], ckpt["mapping"]["eh"]
+                # m = df_pred.vowel.isin([ae, eh])
+                # acc = ((df_pred.p_ae[m] > 0.5) == (df_pred.vowel[m] == ae)).mean()
+                # print(f"val accuracy (ae vs eh): {acc:.3f}")
 
-                    # z_val, y_val, x_val = get_val_results(val_loader, model)
-                    # lda = fit_decision_lda(z_val, y_val, ckpt["mapping"])
-                    df_stim = stim_predictions(model, lda, stim, X)     # evaluate on STIM
-                    print(df_stim.head())
-                    row["exp_cw_dur"], row["exp_cw_spec"], row["exp_fallback"] = get_weights(df_stim)
-                    row["real_cw_dur"], row["real_cw_spec"], row["real_fallback"] = get_weights(df_pred)
-                    row["status"] = "ok"
-                except FileNotFoundError:
-                    row["status"] = "missing"
-                except Exception as e:
-                    row["status"] = f"error:{type(e).__name__}:{e}"
+                # z_val, y_val, x_val = get_val_results(val_loader, model)
+                # lda = fit_decision_lda(z_val, y_val, ckpt["mapping"])
+                df_stim = stim_predictions(model, lda, stim, X)     # evaluate on STIM
+                print(df_stim.head())
+                row["exp_cw_dur"], row["exp_cw_spec"], row["exp_fallback"] = get_weights(df_stim)
+                row["real_cw_dur"], row["real_cw_spec"], row["real_fallback"] = get_weights(df_pred)
+                row["status"] = "ok"
+                # except FileNotFoundError:
+                #     row["status"] = "missing"
+                # except Exception as e:
+                #     row["status"] = f"error:{type(e).__name__}:{e}"
                 rows.append(row)
     return rows
 

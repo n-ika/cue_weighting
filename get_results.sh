@@ -12,13 +12,13 @@ export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
 # program launch
-export type_input="mfcc"
-export beta=0.1 #1e-05
+export type_input="art"
+export beta=0.001 #1e-05
 # export nfft=512 #256
 # export step=128
 export corpus="tim"
 export filtparam="filt"
-export epoch=100
+export epoch=50
 
 export resid=$type_input_$beta_$filtparam
 export err=$root/tmp/err/"$resid"_%A.txt
@@ -29,7 +29,7 @@ sbatch --job-name=$resid --ntasks=1  --partition=clip --account=clip --qos=mediu
 --cpus-per-task=8 --time 0-03:00:00 --begin=now -e $err -o $out \
 --wrap "job_nums=($nums_string); job_num=\${job_nums[\$SLURM_ARRAY_TASK_ID]};\
 python $root/scripts/get_results.py --name_corpus $corpus -b $beta -t \
-$type_input --epoch $epoch" #  --dec
+$type_input --epoch $epoch --dec --filt" # --filt  --dec # run this (all, no dec) + all&dec; ran (if executed) filt dec
 
 #-- filt include to include only ae and eh
 conda deactivate

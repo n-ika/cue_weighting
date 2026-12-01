@@ -52,13 +52,13 @@ def prep_stim(wudf, log_dur=False):
 
 def get_max_len(train_dict,val_dict,type_in):
     if type_in == 'art':
-        stims = get_art_stim(min_scale, max_scale)
+        stims = torch.load('/fs/clip-realspeech/projects/speech_in_noise/me_final/data/stims_art_320_160.pt', weights_only=False)
     else:
-        stims = get_exp_stim(root, wudf, min_scale, max_scale, type_in)
-
+        stims = torch.load('/fs/clip-realspeech/projects/speech_in_noise/me_final/data/stims_mel_512_128.pt', weights_only=False)
+    
     train_lengths = [v.shape[-1] for v in train_dict.values()]
     test_lengths = [v.shape[-1] for v in val_dict.values()]
-    exp_lengths = [v.shape[-1] for v in stim.values()]
+    exp_lengths = [v.shape[-1] for v in stims.values()]
     max_train = max(train_lengths)
     max_test = max(test_lengths)
     max_exp = max(exp_lengths)

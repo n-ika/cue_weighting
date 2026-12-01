@@ -15,9 +15,10 @@ export resid="stat_ex"
 export err=$root/tmp/err/"$resid"_%A_%a.txt
 export out=$root/tmp/out/"$resid"_%A_%a.txt
 
-sbatch --job-name=$resid --ntasks=1  --partition=clip --account=clip --qos=medium --gres=gpu:1 \
+sbatch --job-name=$resid --ntasks=1  --partition=scavenger --account=scavenger --gres=gpu:1 --qos=scavenger \
 --cpus-per-task=8 --time 0-01:00:00 --begin=now -e $err -o $out \
 --wrap "python $root/scripts/extract_cw.py" 
 
 conda deactivate
 
+ # --qos=medium --gres=gpu:1 \

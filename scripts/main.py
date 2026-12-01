@@ -9,7 +9,43 @@ import argparse
 from tqdm import tqdm
 import random
 from util_stim import *
+import numpy as np
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis as LDA
+from sklearn.metrics import balanced_accuracy_score, silhouette_score
+from sklearn.decomposition import PCA
 
+
+@torch.no_grad()
+def _collect_mu(model, loader, device, mapping, keep, max_n=None):
+    """Flattened mu + labels for tokens whose vowel is in `keep`. Restores train/eval mode."""
+    was_training = model.training
+    model.eval()
+    mus, ys, n = [], [], 0
+    for batch in loader:
+        vowels = [f.split('/')[-1].split('_')[1] for f in batch[1]]
+        idx = [i for i, v in enumerate(vowels) if v in keep]
+        if not idx:
+            continue
+        mu, _ = model.encode(batch[0][idx].to(device))       # encoder only, no decode needed
+        mus.append(mu.flatten(1).cpu())
+        ys.extend(mapping[vowels[i]] for i in idx)
+        n += len(idx)
+        if max_n is not None and n >= max_n:
+            break
+    model.train(was_training)
+    return torch.cat(mus).numpy(), np.array(ys)
+
+
+def separability(model, train_loader, val_loader, device, mapping,
+                 keep=('ae', 'eh'), max_train=4000):
+    """LDA fit on train mu, balanced accuracy on val mu (+ silhouette on val PCA-10)."""
+    Xtr, ytr = _collect_mu(model, train_loader, device, mapping, keep, max_train)
+    Xva, yva = _collect_mu(model, val_loader, device, mapping, keep)
+    lda = LDA(solver='lsqr', shrinkage='auto').fit(Xtr, ytr)
+    return {
+        'sep_acc': float(balanced_accuracy_score(yva, lda.predict(Xva))),
+        'sep_sil': float(silhouette_score(PCA(10).fit_transform(Xva), yva)),
+    }
 
 def get_beta(current_step, warmup_steps, anneal_steps, max_beta):
     """
@@ -73,10 +109,11 @@ def evaluate_vae(model, data_loader, mapping, device, cue, weight, beta, dec, on
     pbar.set_postfix(avg_metrics)
     return avg_metrics
 
-
-def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, epochs, beta, corpus_dir, dec, mapping):
+# def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, epochs, beta, corpus_dir, dec, mapping):
+def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, epochs, beta, corpus_dir, dec, mapping,
+              eval_every=5, patience=None):                                   # CHANGED: eval frequency + optional early stop
     """Train the VAE model"""
-    model.train()
+    # model.train()                                                           # CHANGED: moved inside the epoch loop
     loss_track = []
     avg_eval_metrics_history = []
     global_step = 0
@@ -88,14 +125,15 @@ def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, ep
     ANNEAL_STEPS = int(total_steps * anneal_ratio)
     num_classes = len(mapping)
     one_hot_lookup = torch.eye(num_classes, device=device)
+    best_score, best_epoch, evals_since_best = -np.inf, 0, 0
 
     for epoch in range(1,epochs+1):
+        model.train()
         total_loss = 0
         total_recon_loss = 0
         total_kl_loss = 0
         for idx, batch in enumerate(dataloader):
             data = batch[0].to(device)
-            # data = data[..., :8] #FIXME
             labels_str = [f.split('/')[-1].split('_')[1] for f in batch[1]]
             labels = torch.tensor([mapping[label] for label in labels_str], dtype=torch.long)
             if num_classes > 2:
@@ -104,7 +142,6 @@ def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, ep
                 labels = labels.unsqueeze(1).to(device=device, dtype=torch.float32)
             optimizer.zero_grad()
             recon_batch, mu, logvar, decision = model(data)
-            # print(recon_batch.shape)
             current_beta = get_beta(global_step, WARMUP_STEPS, ANNEAL_STEPS, beta)
 
             loss, recon_loss, kl_loss, d_loss = omega_loss(recon_batch, 
@@ -117,7 +154,6 @@ def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, ep
                                                    cue=cue, 
                                                    weight=weight, 
                                                    beta=current_beta)
-            print('kl', kl_loss.item())
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
@@ -126,19 +162,102 @@ def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, ep
             total_kl_loss += kl_loss.item()
             loss_track.append(loss.item())
             global_step += 1
-        if epoch % 10 == 0:
-            avg_eval_metrics_history.append(evaluate_vae(model, eval_loader, mapping, device, cue, weight, beta, dec, one_hot_lookup))
-            torch.save(model.state_dict(), f"{corpus_dir}/ckpt_{epoch}.pth")
+
         avg_loss = total_loss / len(dataloader) 
         avg_recon_loss = total_recon_loss / len(dataloader) 
         avg_kl_loss = total_kl_loss / len(dataloader) 
-        print('total kl', total_kl_loss)
-        print(f'Epoch {epoch+1}/{epochs}, Loss: {avg_loss:.4f}, '
+        print(f'Epoch {epoch}/{epochs}, Loss: {avg_loss:.4f}, '
               f'Recon Loss: {avg_recon_loss:.4f}, KL Loss: {avg_kl_loss:.4f}')
+
+        if epoch % eval_every == 0:                                           # CHANGED
+            m = evaluate_vae(model, eval_loader, mapping, device, cue, weight, beta, dec, one_hot_lookup)  # CHANGED
+            m.update(separability(model, dataloader, eval_loader, device, mapping))                        # CHANGED
+            m.update(epoch=epoch, beta_now=current_beta)                                                   # CHANGED
+            avg_eval_metrics_history.append(m)                                                             # CHANGED
+            pd.DataFrame(avg_eval_metrics_history).to_csv(f"{corpus_dir}/eval_history.csv", index=False)   # CHANGED: curve per run
+            torch.save(model.state_dict(), f"{corpus_dir}/ckpt_{epoch}.pth")
+            print(f"  [eval] sep_acc={m['sep_acc']:.3f}  sep_sil={m['sep_sil']:.3f}  "                    # CHANGED
+                  f"val_recon={m['recon_loss']:.4f}  val_kl={m['kl_loss']:.2f}")
+
+            if m['sep_acc'] > best_score:                                                                  # CHANGED
+                best_score, best_epoch, evals_since_best = m['sep_acc'], epoch, 0
+                torch.save(model.state_dict(), f"{corpus_dir}/ckpt_best.pth")
+            else:
+                evals_since_best += 1
+            if patience is not None and evals_since_best >= patience:                                     # CHANGED: off by default
+                print(f"Early stop at epoch {epoch}; best sep_acc={best_score:.3f} at epoch {best_epoch}")
+                break
 
     df = pd.DataFrame(loss_track)
     df.to_csv(f"{corpus_dir}/loss.csv")
     torch.save(avg_eval_metrics_history, f"{corpus_dir}/eval_metrics.pth")
+
+# def train_vae(model, dataloader, eval_loader, optimizer, device, cue, weight, epochs, beta, corpus_dir, dec, mapping):
+#     """Train the VAE model"""
+#     model.train()
+#     loss_track = []
+#     avg_eval_metrics_history = []
+#     global_step = 0
+#     warmup_ratio = 0.1
+#     anneal_ratio = 0.3
+    
+#     total_steps = len(dataloader) * epochs
+#     WARMUP_STEPS = int(total_steps * warmup_ratio)
+#     ANNEAL_STEPS = int(total_steps * anneal_ratio)
+#     num_classes = len(mapping)
+#     one_hot_lookup = torch.eye(num_classes, device=device)
+
+#     for epoch in range(1,epochs+1):
+#         model.train()
+#         total_loss = 0
+#         total_recon_loss = 0
+#         total_kl_loss = 0
+#         for idx, batch in enumerate(dataloader):
+#             data = batch[0].to(device)
+#             # data = data[..., :8] #FIXME
+#             labels_str = [f.split('/')[-1].split('_')[1] for f in batch[1]]
+#             labels = torch.tensor([mapping[label] for label in labels_str], dtype=torch.long)
+#             if num_classes > 2:
+#                 labels = one_hot_lookup[labels].to(device)
+#             else:
+#                 labels = labels.unsqueeze(1).to(device=device, dtype=torch.float32)
+#             optimizer.zero_grad()
+#             recon_batch, mu, logvar, decision = model(data)
+#             # print(recon_batch.shape)
+#             current_beta = get_beta(global_step, WARMUP_STEPS, ANNEAL_STEPS, beta)
+
+#             loss, recon_loss, kl_loss, d_loss = omega_loss(recon_batch, 
+#                                                    data, 
+#                                                    mu, 
+#                                                    logvar, 
+#                                                    decision,
+#                                                    labels, 
+#                                                    dec,                                                  
+#                                                    cue=cue, 
+#                                                    weight=weight, 
+#                                                    beta=current_beta)
+#             # print('kl', kl_loss.item())
+#             loss.backward()
+#             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+#             optimizer.step()
+#             total_loss += loss.item()
+#             total_recon_loss += recon_loss.item()
+#             total_kl_loss += kl_loss.item()
+#             loss_track.append(loss.item())
+#             global_step += 1
+#         if epoch % 10 == 0:
+#             avg_eval_metrics_history.append(evaluate_vae(model, eval_loader, mapping, device, cue, weight, beta, dec, one_hot_lookup))
+#             torch.save(model.state_dict(), f"{corpus_dir}/ckpt_{epoch}.pth")
+#         avg_loss = total_loss / len(dataloader) 
+#         avg_recon_loss = total_recon_loss / len(dataloader) 
+#         avg_kl_loss = total_kl_loss / len(dataloader) 
+#         # print('total kl', total_kl_loss)
+#         print(f'Epoch {epoch+1}/{epochs}, Loss: {avg_loss:.4f}, '
+#               f'Recon Loss: {avg_recon_loss:.4f}, KL Loss: {avg_kl_loss:.4f}')
+
+#     df = pd.DataFrame(loss_track)
+#     df.to_csv(f"{corpus_dir}/loss.csv")
+#     torch.save(avg_eval_metrics_history, f"{corpus_dir}/eval_metrics.pth")
 
 
 def main(args):
@@ -215,34 +334,7 @@ def main(args):
               cue=cue, weight=weight, epochs=epochs, beta=beta, 
               corpus_dir=corpus_out_dir, dec=args.dec, mapping=mapping)
 
-    # # Generate samples
-    # with torch.no_grad():
-    #     # Sample from latent space
-    #     z = torch.randn(batch_size,h_dim).to(device)
-    #     samples = model.decode(z,batch=batch_size,time=10).cpu()
-        
-    #     # Plot samples
-    #     fig, axes = plt.subplots(4, 4, figsize=(12, 12))
-    #     for i, ax in enumerate(axes.flat):
-    #         if i < len(samples):
-    #             ax.imshow(samples[i,0,:,:], aspect='auto', origin='lower', cmap='viridis')
-    #             ax.axis('off')
-    #     plt.tight_layout()
-    #     plt.savefig(root+f"figs/{name_corpus}_recon_samples_{beta}_{cue}_{weight}.png")
-    #     plt.close()
 
-    # # Generate original samples
-    # sample_batch = next(iter(train_loader))[0]
-    # # sample_batch = sample_batch[0]
-    # # Plot samples
-    # fig, axes = plt.subplots(4, 4, figsize=(12, 12))
-    # for i, ax in enumerate(axes.flat):
-    #     if i < len(sample_batch):
-    #         ax.imshow(sample_batch[i,0,:,:], aspect='auto', origin='lower', cmap='viridis')
-    #         ax.axis('off')
-    #     plt.tight_layout()
-    #     plt.savefig(root+f"figs/{name_corpus}_original_samples_{beta}_{cue}_{weight}.png")
-    #     plt.close()
     
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

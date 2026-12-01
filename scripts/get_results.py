@@ -71,15 +71,15 @@ def train_lda(res, mapping):
 
 
 
-def test_lda_exp(model, min_scale, max_scale, max_len, wudf, device, type_in, mapping, stim_vals, lda_model=None):
-    root = "/fs/clip-realspeech/projects/speech_in_noise/me_final/data/orig_test_stimuli/"
+def test_lda_exp(model, max_len, device, type_in, mapping, stim_vals, lda_model=None):
+    root = "/fs/clip-realspeech/projects/speech_in_noise/me_final/data/"
     if type_in == 'art':
-        stims = get_art_stim(min_scale, max_scale)
+        stims = torch.load(root+'stims_art_320_160.pt', weights_only=False)
     else:
-        stims = get_exp_stim(root, wudf, min_scale, max_scale, type_in)
+        stims = torch.load(root+f'stims_{type_in}_512_128.pt', weights_only=False)
     stims_loader = DataLoader(
                         CorpusData(stims),
-                        batch_size=4,
+                        batch_size=7,
                         shuffle=False, 
                         collate_fn=PadCollate(dim=-1,type_input=type_in,max_len=max_len)
                     )
@@ -162,13 +162,11 @@ def main(args):
     if type_input == 'art':
         nfft = 320
         step = 160
-        max_len = 42
         n_channels = 6
     else:
         n_channels = 13
         nfft = 512
         step = 128
-
     if dec:
         type_model = 'dec'
         decid = '_dec'
@@ -177,22 +175,13 @@ def main(args):
         decid = ''
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    # >>> [S01] NEW
     stim_ckpt = torch.load(args.stim_ckpt, weights_only=False)      # holds w, scaler, feature_names, log_dur
-    # <<<
     wudf = pd.read_csv('/fs/clip-realspeech/projects/speech_in_noise/me_final/data/meta/wustim_metadata.csv')
-    # >>> [S01] NEW: from the raw wudf (prep_stim does its own averaging)
     stim_vals = stim_cue_values(wudf, stim_ckpt)
     print("stimulus (s_01, dur_01):", stim_vals)      # sanity check: s_01 should rise with spec_step
-    # <<<
-    # >>> [S01] REMOVED: wudf['duration'] / wudf['formant'] (step-averaged raw values, no longer used)
     corpus_data_id = f'{name_corpus}_{type_input}_{nfft}_{step}'
     df_meta = pd.read_csv(root+f'data/meta/{corpus_data_id}.csv')
-    # >>> [S01] MODIFIED: replaces the three per-speaker z-score lines + minmax_data(df_meta).
-    #     Same per-speaker z-scoring, then s = [f1_norm, f2_norm] @ w and the stimulus scaler.
-    #     Done on ALL vowels, before the eh/ae filter below.
     df_meta = add_s_columns(df_meta, stim_ckpt, by='spk')
-    # <<<
     dataset_dict = torch.load(root+f'data/{corpus_data_id}.pt',weights_only=False)
     train_dict = dataset_dict['train']
     val_dict = dataset_dict['val']
@@ -204,26 +193,17 @@ def main(args):
         val_dict = {k: v for k, v in val_dict.items() if k in filenames}
         mapping = {'eh':0, 'ae':1}
         filt_id = 'filt'
-        max_len = 56
         N = 1
-        if type_input == 'art':
-            max_len = 42
     else:
         filt_id = 'all'
         mapping = dataset_dict['mapping']
-        max_len = 64
         N = 20
-        if type_input == 'art':
-            max_len = 49
+    max_len = get_max_len(train_dict, val_dict, type_input)
 
     val_loader = DataLoader(CorpusData(val_dict), batch_size=batch_size, shuffle=False, collate_fn=PadCollate(dim=1,max_len=max_len,type_input=type_input))
     train_loader = DataLoader(CorpusData(train_dict), batch_size=batch_size, shuffle=False, collate_fn=PadCollate(dim=1,max_len=max_len,type_input=type_input))
-    min_scale = dataset_dict['min']
-    max_scale = dataset_dict['max']
-    ae_eh = [mapping['ae'], mapping['eh']]      # >>> [BUG 3] NEW
+    ae_eh = [mapping['ae'], mapping['eh']] 
 
-    # >>> [S01] REMOVED: `for f_choice in [1, 2]` loop. s already combines F1 and F2, so there is one pass.
-    # >>> [BUG 11] MODIFIED: one dict per sim, appended at the end (try/except restored)
     if cue == 'none':
         weight = 1.0
     else:
@@ -260,9 +240,8 @@ def main(args):
             # [GLM] degenerate handling now lives inside get_weights (old nunique()==1 check removed)
             row['real_cw_dur'], row['real_cw_spec'], row['real_degenerate'] = get_weights(dec_real_df)
 
-            dec_df = test_lda_exp(model, min_scale, max_scale, max_len, wudf, device, type_input,
-                                mapping, stim_vals, lda_model)            # [S01] new args
-            # [BUG 9] old check used dec_df.dec, a column that doesn't exist -> AttributeError
+            dec_df = test_lda_exp(model, max_len, device, type_input,
+                                mapping, stim_vals, lda_model)
             row['exp_cw_dur'], row['exp_cw_spec'], row['exp_degenerate'] = get_weights(dec_df)
             row['status'] = 'ok'
             print('done processing')
@@ -286,7 +265,7 @@ if __name__ == "__main__":
     parser.add_argument("--root", "-r", type=str, default="/fs/clip-projects/realspeech/projects/speech_in_noise/me_final/", help="Root directory for data and models")
     parser.add_argument("--name_corpus", "-n", type=str, default="tim", help="Corpus name for data loading")  
     parser.add_argument("--beta", "-b", type=float, default=0.00001, help="Weight for the KL divergence term")
-    parser.add_argument("--epoch", "-e", type=int, default=30, help="Checkpoint epoch to load")
+    parser.add_argument("--epoch", "-e", type=int, default=50, help="Checkpoint epoch to load")
     parser.add_argument("--batch_size", "-bs", type=int, default=16, help="Batch size for training")
     parser.add_argument("--type_input", "-t", type=str, default='mel', help="Type of input for spectrogram extraction [spectral, mel, mfcc, art]")
     parser.add_argument("--filt", action='store_true', help="Boolean. Whether to filter dataset to only include 'ae' and 'eh' phones")

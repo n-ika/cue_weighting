@@ -194,15 +194,14 @@ def vae_loss(recon_x, x, mu, logvar, beta=1.0):
         Total loss, reconstruction loss, KL divergence
     """
     # Reconstruction loss (MSE for spectrograms)
-    recon_loss = F.mse_loss(recon_x, x, reduction='mean')
+    recon_loss = F.mse_loss(recon_x, x, reduction='mean').flatten(1).sum(dim=1).mean()
     
     # KL divergence
-    kl_div = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+    kl_div = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp()).flatten(1).sum(dim=1).mean()
     # Total loss
     total_loss = recon_loss + beta * kl_div
     
     return total_loss, recon_loss, kl_div, 0
-
 
 def filter_cue(x, cue='formants', weight=0.99):
     """
@@ -254,62 +253,18 @@ def filter_cue_mfcc(x, cue='formants', weight=0.99):
         mask = torch.ones(x.size())
     return mask
 
-    # """
-    # Filter out reconstructions that are too short based on energy threshold
-    
-    # Args:
-    #     recon_x: Reconstructed input
-    #     x: Original input
-    #     threshold: Energy threshold to determine valid duration
-        
-    # Returns:
-    #     Mask indicating which samples pass the duration filter
-    # """
-    # batch_size = x.size(0)
-    # mask = torch.zeros(batch_size, dtype=torch.bool)
-    
-    # for i in range(batch_size):
-    #     original_energy = torch.sum(x[i]**2)
-    #     recon_energy = torch.sum(recon_x[i]**2)
-        
-    #     if recon_energy / original_energy > threshold:
-    #         mask[i] = True
-            
-    # return mask
-
-
-# def masked_recon_loss(recon_x, x, lengths):
-#     """
-#     recon_x, x: [B, 1, n_mels, T]  (T = max_len, padded)
-#     lengths:    [B]  -- number of REAL (non-padded) time frames per sample
-#     """
-#     B, C, F, T = x.shape
-#     device = x.device
-
-#     # Build a [B, T] mask: True for real frames, False for padding
-#     time_idx = torch.arange(T, device=device).unsqueeze(0)      # [1, T]
-#     mask = (time_idx < lengths.unsqueeze(1))                    # [B, T], bool
-
-#     # Expand mask to match x's shape: [B, 1, F, T]
-#     mask = mask.unsqueeze(1).unsqueeze(1)          # [B, 1, 1, T]
-#     mask = mask.expand(B, C, F, T).float()          # [B, 1, F, T] -> broadcasts to F
-
-#     sq_diff = (recon_x - x) ** 2                    # [B, 1, F, T]
-#     masked_sq_diff = sq_diff * mask
-
-#     # Sum per-sample over valid elements only, normalize by valid count per-sample
-#     per_sample_loss = masked_sq_diff.view(B, -1).sum(dim=1)     # [B]
-#     valid_counts = mask.view(B, -1).sum(dim=1).clamp(min=1)     # [B], avoid /0
-
-#     per_sample_loss = per_sample_loss / valid_counts   # mean over valid elements, per sample
-#     recon_loss = per_sample_loss.mean()                 # mean over batch
-
-#     return recon_loss
+  
 
 def omega_loss(recon_x, x, mu, logvar, decision, label, dec, 
                cue='duration', weight=0.99, beta=1.0):
     # 1. Reconstruction Loss
     recon_diff = (recon_x - x) ** 2
+
+    # CHANGED: mask out padded frames. A frame (time step) is padding if it is all-zero
+    #          across every non-batch, non-time dim (freq/channels). Time is the last dim.
+    feat_dims = tuple(range(1, x.dim() - 1))                         # CHANGED: (1,2) for [B,1,F,T], (1,) for [B,C,T]
+    pad_mask = (x.abs().sum(dim=feat_dims, keepdim=True) > 0).float()  # CHANGED: [B,1,1,T] or [B,1,T], 1 = real frame
+    recon_diff = recon_diff * pad_mask                               # CHANGED: padding contributes 0 to the loss
 
     # # 1.1 Apply cue-based weighting if weight != 1.0
     if weight != 1.0:
@@ -343,10 +298,64 @@ def omega_loss(recon_x, x, mu, logvar, decision, label, dec,
     return total, recon_loss, kl_div, d_loss
 
 
+# def omega_loss(recon_x, x, mu, logvar, decision, label, dec, 
+#                cue='duration', weight=0.99, beta=1.0):
+#     # 1. Reconstruction Loss
+#     recon_diff = (recon_x - x) ** 2
+
+#     # # 1.1 Apply cue-based weighting if weight != 1.0
+#     if weight != 1.0:
+#         if x.ndim == 3 and x.shape[1] == 13:
+#             omega_weight = filter_cue_mfcc(x, cue=cue, weight=weight).to(x.device)
+#             # recon_diff = recon_diff[:,:,10]
+#         else:
+#             omega_weight = filter_cue(x, cue=cue, weight=weight).to(x.device)
+#             # recon_diff = recon_diff[:,:,:,10]
+#         dims_to_sum = tuple(range(1, recon_diff.dim())) # Sum over everything except Batch (dim 0)
+#         recon_loss = torch.mean(torch.sum(recon_diff * omega_weight, dim=dims_to_sum))
+#         # recon_loss = torch.mean(torch.sum(recon_diff, dim=dims_to_sum))
+#     else:
+#         dims_to_sum = tuple(range(1, recon_diff.dim())) # Sum over everything except Batch (dim 0)
+#         recon_loss = torch.mean(torch.sum(recon_diff, dim=dims_to_sum))
+
+
+#     # 2. KL Divergence with Free Bits
+#     # free_bits = 0.1
+#     kl_per_elem = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())   # [B, C, F, T]
+#     # kl_per_elem = torch.clamp(kl_per_elem, min=free_bits)           # per-element floor
+#     kl_div = kl_per_elem.view(kl_per_elem.size(0), -1).sum(dim=1)   # SUM over C*F*T -> [B]
+#     kl_div = kl_div.mean() 
+
+#     # 3. Decision Loss
+#     d_loss = dec_loss(decision, label) if dec else torch.tensor(0.0, device=x.device)
+    
+#     # 4. Total Loss
+#     total = recon_loss + (beta * kl_div) + d_loss
+
+#     return total, recson_loss, kl_div, d_loss
+
+
 def dec_loss(decision,label):
-    if decision.ndim <= 2:
+    if decision.shape[-1] == 1:
         ce_loss = nn.BCEWithLogitsLoss()
     else:
         ce_loss = nn.CrossEntropyLoss()
     loss = ce_loss(decision, label)
     return loss
+
+# def dec_loss(decision, label):
+#     # if decision.ndim <= 2:
+#     #     ce_loss = nn.BCEWithLogitsLoss()
+#     # else:
+#     #     ce_loss = nn.CrossEntropyLoss()
+#     # loss = ce_loss(decision, label)
+#     if decision.shape[-1] == 1:
+#         # binary: logits [B,1], label [B,1] or [B] float {0,1}
+#         loss = F.binary_cross_entropy_with_logits(decision.view(-1), label.float().view(-1))  # CHANGED
+#     else:
+#         # loss = F.cross_entropy(decision, label.long().view(-1))
+#         # CHANGED: training loop passes one-hot float [B,N]; convert to class indices
+#         if label.ndim == 2:
+#             label = label.argmax(dim=1)
+#         loss = F.cross_entropy(decision, label.long())
+#     return loss

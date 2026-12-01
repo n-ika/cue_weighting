@@ -13,12 +13,12 @@ export MKL_NUM_THREADS=1
 
 # program launch
 
-export cue="none" # "formants" or duration or none
-export type_input="mfcc"
-export betas=(0.001 0.1 1.1 1.25)
-export weight=1.0 #0.999 #0.99 #1.0
+export cue="formants" # "formants" or duration or none
+export type_input="mfcc" # HAVE NOT RAN YET< AS WELL AS ANY ALL+DEC (nov 24)
+export betas=(0.00001)
+export weight=0.99 #0.999 #0.99 #1.0
 export corpus="tim"
-export nums=({1..1})
+export nums=({1..100})
 nums_string="${nums[*]}"
 
 # for corpus in ${corpora[*]}
@@ -29,11 +29,11 @@ do
 	export err=$root/tmp/mdl/err/"$resid"_%A_%a.txt
 	export out=$root/tmp/mdl/out/"$resid"_%A_%a.txt
 	export wav_path=/fs/clip-realspeech/projects/feats_analysis/vowel_analysis/extracted_wavs/"${corpus^^}"
-	sbatch --job-name=$resid --array=0-0 --ntasks=1  --partition=clip --account=clip --qos=medium --gres=gpu:1 \
-	--cpus-per-task=8 --time 0-03:00:00 --begin=now -e $err -o $out \
+	sbatch --job-name=$resid --array=0-99 --ntasks=1  --partition=clip --account=clip --qos=default --gres=gpu:1 \
+	--cpus-per-task=4 --time 0-03:00:00 --begin=now -e $err -o $out \
 	--wrap "job_nums=($nums_string); job_num=\${job_nums[\$SLURM_ARRAY_TASK_ID]};\
 	python $root/scripts/main.py -c $cue --name_corpus $corpus -w $weight -b $beta -t \
-	$type_input --sim_num \$job_num --epochs 100 -lr 0.0001 --only_ae_eh" 
+	$type_input --sim_num \$job_num --epochs 60 -lr 0.0001" #--dec
 done
 # done
 # only use --only_ae_eh for when filtering dataset to only include 'ae' and 'eh' phones
