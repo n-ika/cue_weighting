@@ -10,7 +10,7 @@ import pandas as pd
 import torch
 import statsmodels.api as sm
 
-from models import LinearVAE
+from model import LinearVAE
 from create_data import (load_data, model_dir, prep_stim, transform_stimuli, STIM_PATH, TOY)
 
 CORPORA = ["timit", "timit_allv"]     # binary (ae/eh) and N-class corpora

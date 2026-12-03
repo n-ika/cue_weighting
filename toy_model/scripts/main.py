@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
 
-from models import LinearVAE, omega_loss
+from model import LinearVAE, omega_loss
 from create_data import load_data, model_dir
 
 

@@ -7,7 +7,7 @@ import statsmodels.api as sm
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis as LDA
 import warnings
 
-from models import LinearVAE
+from model import LinearVAE
 from create_data import (load_data, model_dir, prep_stim, transform_stimuli, STIM_PATH, TOY)
 
 CORPORA = ["timit", "timit_allv"]
